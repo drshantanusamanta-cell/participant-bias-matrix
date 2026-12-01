@@ -46,17 +46,33 @@ def load_history(mtime: float) -> pd.DataFrame:
     return core.load_cache()[0]
 
 
-def run_fetch(start=None, end=None):
-    bar = st.sidebar.progress(0.0, text="Starting…")
+def run_fetch(start=None, end=None, force=False):
+    bar = st.sidebar.progress(0.0, text="Connecting to NSE…")
     try:
-        r = core.fetch_and_save(start, end, progress=lambda f, t: bar.progress(min(f, 1.0), text=t))
+        r = core.fetch_and_save(start, end, progress=lambda f, t: bar.progress(min(f, 1.0), text=t), force=force)
         bar.empty()
-        msg = (f"Added {r['added']} new session(s). Latest stored: {r['last']:%d %b %Y}."
-               if r["added"] else f"No new sessions found (NSE publishes after ~7 PM IST). "
-                                  f"Latest stored: {r['last']:%d %b %Y}.")
+        fmt_d = lambda ds: ", ".join(f"{d:%a %d %b}" for d in sorted(ds))
+        lines = []
+        if r["added"]:
+            lines.append(f"✅ Added {r['added']} session(s): {fmt_d(r['ok'])}.")
+        for d, stt in sorted(r["partial"].items()):
+            lines.append(f"⚠️ {d:%a %d %b}: saved, but {stt[4:-1]} — fetch that day again later to complete it.")
+        if r["not_published"]:
+            lines.append(f"⏳ Not published by NSE yet: {fmt_d(r['not_published'])}. NSE usually posts these "
+                         "files after 7–8 PM IST, sometimes later — try again later.")
+        if r["holidays"]:
+            lines.append(f"📅 No NSE files (holiday): {fmt_d(r['holidays'])}.")
+        for d, stt in sorted(r["failed"].items()):
+            lines.append(f"❌ {d:%a %d %b}: {stt}. Nothing was saved for this day; it will be tried again on "
+                         "the next fetch. If it keeps failing, NSE is refusing this server — download the "
+                         "files from nseindia.com and use 'Add data from files'.")
+        if not r["checked"]:
+            lines.append("Nothing to fetch: every trading day up to today is already stored.")
         if not r["nifty_ok"]:
-            msg += " NIFTY closes could not be updated this time."
-        st.session_state["fetch_msg"] = ("success", msg)
+            lines.append("⚠️ NIFTY prices (Yahoo Finance) could not be updated this time.")
+        lines.append(f"Latest stored session: **{r['last']:%a %d %b %Y}**.")
+        kind = "error" if r["failed"] and not r["added"] else ("success" if r["added"] else "info")
+        st.session_state["fetch_msg"] = (kind, "  \n".join(lines))
     except Exception as e:
         bar.empty()
         st.session_state["fetch_msg"] = ("error", f"Fetch failed: {e}. If NSE is blocking this server, "
@@ -218,10 +234,12 @@ def sidebar():
         run_fetch()
     with st.sidebar.expander("Backfill / re-fetch a date range"):
         c1, c2 = st.columns(2)
-        d1 = c1.date_input("From", dt.date.today() - dt.timedelta(days=30), format="DD/MM/YYYY")
-        d2 = c2.date_input("To", dt.date.today(), format="DD/MM/YYYY")
+        d1 = c1.date_input("From", core.today_ist() - dt.timedelta(days=30), format="DD/MM/YYYY")
+        d2 = c2.date_input("To", core.today_ist(), format="DD/MM/YYYY")
+        recheck = st.checkbox("Also re-check days marked as holidays", value=True,
+                              help="Use this if a trading day was wrongly skipped as a holiday earlier.")
         if st.button("Fetch this range", width="stretch"):
-            run_fetch(d1, d2)
+            run_fetch(d1, d2, force=recheck)
     if info["n"]:
         with open(core.CACHE_FILE, "rb") as f:
             st.sidebar.download_button("⬇️ Download history.csv", f.read(), "history.csv", "text/csv",
@@ -276,7 +294,7 @@ def main():
 
     msg = st.session_state.pop("fetch_msg", None)
     if msg:
-        (st.success if msg[0] == "success" else st.error)(msg[1])
+        {"success": st.success, "info": st.info}.get(msg[0], st.error)(msg[1])
 
     if not info["n"]:
         st.info("No saved data yet. Log in as owner and press **📥 Fetch new days from NSE**." if not owner
@@ -289,7 +307,7 @@ def main():
     if len(hist) < 30:
         st.error("Fewer than 30 sessions saved - fetch or add more data.")
         return
-    stale = (pd.Timestamp(dt.date.today()) - full["date"].max()).days
+    stale = (pd.Timestamp(core.today_ist()) - full["date"].max()).days
     if stale > 3 and owner:
         st.warning(f"Saved data ends {full['date'].max():%d %b %Y} ({stale} days ago). "
                    "Press **📥 Fetch new days from NSE** to update.")
@@ -300,7 +318,7 @@ def main():
     med = core.composite(sc, wm)
     nifty = (hist.set_index("date")["NIFTY"].dropna() if "NIFTY" in hist.columns
              else pd.Series(dtype=float))
-    end = dt.date.today()
+    end = core.today_ist()
     last = m.index[-1]
     s_val, m_val = short.iloc[-1], med.iloc[-1]
     s_lab, m_lab = core.bias_label(s_val), core.bias_label(m_val)

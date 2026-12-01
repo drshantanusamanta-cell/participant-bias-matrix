@@ -13,6 +13,7 @@ from __future__ import annotations
 import io
 import os
 import datetime as dt
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -96,40 +97,83 @@ def validate_oi(rec: dict) -> list[str]:
 
 
 # ----------------------------------------------------------------- fetching
-def _get(url: str, session: requests.Session):
+def today_ist() -> dt.date:
+    """Today's date in India (Streamlit Cloud servers run on UTC)."""
+    return (dt.datetime.utcnow() + dt.timedelta(hours=5, minutes=30)).date()
+
+
+def new_session() -> requests.Session:
+    """A session that first visits nseindia.com to pick up the cookies NSE's servers sometimes expect."""
+    s = requests.Session()
+    s.headers.update(HEADERS)
     try:
-        r = session.get(url, headers=HEADERS, timeout=20)
-        if r.status_code == 200 and len(r.content) > 200:
-            return r.content
-        return None
+        s.get("https://www.nseindia.com/", timeout=10)
     except requests.RequestException:
-        return None
+        pass
+    return s
 
 
-def fetch_day(d: dt.date, session: requests.Session) -> dict | None:
-    """Fetch and parse all three files for one date. None if not a trading day."""
-    oi = _get(f"{BASE}/nsccl/fao_participant_oi_{d:%d%m%Y}.csv", session)
+def _get(url: str, session: requests.Session, kind: str = "csv", tries: int = 3) -> tuple[bytes | None, str]:
+    """Download one NSE file. Returns (content, status) where status is
+    'ok', 'notfound' (HTTP 404: holiday or not published yet), 'blocked' (403/401/429, or a web page
+    instead of the file) or 'error: …' (timeouts, server errors). Retries everything except 404."""
+    status = "error"
+    for attempt in range(tries):
+        try:
+            r = session.get(url, headers=HEADERS, timeout=25)
+            code = r.status_code
+            if code == 404:
+                return None, "notfound"
+            if code == 200 and len(r.content) > 200:
+                body = r.content
+                looks_html = body[:200].lstrip().lower().startswith((b"<!doctype", b"<html"))
+                if kind == "csv" and (looks_html or b"Client Type" not in body[:600]):
+                    status = "blocked (got a web page, not the file)"
+                elif kind == "xls" and looks_html:
+                    status = "blocked (got a web page, not the file)"
+                else:
+                    return body, "ok"
+            elif code in (401, 403, 429):
+                status = f"blocked (HTTP {code})"
+            else:
+                status = f"error (HTTP {code})"
+        except requests.RequestException as e:
+            status = f"error ({type(e).__name__})"
+        time.sleep(1.5 * (attempt + 1))
+    return None, status
+
+
+def fetch_day(d: dt.date, session: requests.Session) -> tuple[dict | None, str]:
+    """Fetch and parse all three files for one date. Returns (record or None, status of the OI file)."""
+    oi, status = _get(f"{BASE}/nsccl/fao_participant_oi_{d:%d%m%Y}.csv", session, "csv")
     if oi is None:
-        return None
+        return None, status
     rec = {"date": pd.Timestamp(d)}
     try:
         rec.update(parse_participant_csv(oi, ""))
-    except Exception:
-        return None
-    vol = _get(f"{BASE}/nsccl/fao_participant_vol_{d:%d%m%Y}.csv", session)
+    except Exception as e:
+        return None, f"error (could not read OI file: {type(e).__name__})"
+    if "FII_FIL" not in rec:
+        return None, "error (OI file had no FII row)"
+    notes = []
+    vol, vs = _get(f"{BASE}/nsccl/fao_participant_vol_{d:%d%m%Y}.csv", session, "csv")
     if vol is not None:
         try:
             rec.update(parse_participant_csv(vol, "V_"))
         except Exception:
-            pass
-    fs = _get(f"{BASE}/fo/fii_stats_{d.day:02d}-{d:%b}-{d.year}.xls", session)
+            notes.append("volume file unreadable")
+    else:
+        notes.append(f"volume file {vs}")
+    fs, fss = _get(f"{BASE}/fo/fii_stats_{d.day:02d}-{d:%b}-{d.year}.xls", session, "xls")
     if fs is not None:
         try:
             rec.update(parse_fii_stats(fs))
         except Exception:
-            pass
+            notes.append("FII stats unreadable")
+    else:
+        notes.append(f"FII stats {fss}")
     rec["issues"] = "; ".join(validate_oi(rec))
-    return rec
+    return rec, "ok" + (f" ({'; '.join(notes)})" if notes else "")
 
 
 def load_cache() -> tuple[pd.DataFrame, set]:
@@ -150,31 +194,34 @@ def save_cache(hist: pd.DataFrame, missing: set):
         f.write("\n".join(sorted(missing)))
 
 
-def update_history(start: dt.date, end: dt.date, progress=None, workers: int = 8) -> pd.DataFrame:
-    """Incrementally fetch every weekday between start and end that is not cached."""
+def update_history(start: dt.date, end: dt.date, progress=None, workers: int = 3,
+                   force: bool = False) -> dict:
+    """Fetch every weekday between start and end that is not stored yet. Returns {date: status}.
+    Only an HTTP 404 more than 3 days old is remembered as a holiday; blocked or failed requests are
+    never remembered, so the next fetch tries them again. `force` re-checks remembered holidays too."""
     hist, missing = load_cache()
     have = set(hist["date"].dt.date) if not hist.empty else set()
     days = [start + dt.timedelta(n) for n in range((end - start).days + 1)]
-    todo = [d for d in days if d.weekday() < 5 and d not in have and d.isoformat() not in missing]
-    new = []
+    todo = [d for d in days if d.weekday() < 5 and d not in have and (force or d.isoformat() not in missing)]
+    report, new = {}, []
     if todo:
-        session = requests.Session()
+        session = new_session()
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            for i, (d, rec) in enumerate(zip(todo, ex.map(lambda x: fetch_day(x, session), todo))):
-                if rec is None:
-                    # remember holidays, but keep re-trying the last 3 days (file may be late)
-                    if (dt.date.today() - d).days > 3:
-                        missing.add(d.isoformat())
-                else:
+            for i, (d, (rec, status)) in enumerate(zip(todo, ex.map(lambda x: fetch_day(x, session), todo))):
+                report[d] = status
+                if rec is not None:
                     new.append(rec)
+                    missing.discard(d.isoformat())
+                elif status == "notfound" and (today_ist() - d).days > 3:
+                    missing.add(d.isoformat())
                 if progress:
-                    progress((i + 1) / len(todo), f"Fetched {d:%d %b %Y}")
+                    progress((i + 1) / len(todo), f"{d:%d %b %Y}: {status}")
     if new:
         hist = pd.concat([hist, pd.DataFrame(new)], ignore_index=True)
     if not hist.empty:
         hist = hist.drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
     save_cache(hist, missing)
-    return hist[(hist["date"].dt.date >= start) & (hist["date"].dt.date <= end)].reset_index(drop=True)
+    return report
 
 
 def history_info() -> dict:
@@ -199,20 +246,30 @@ def add_nifty(hist: pd.DataFrame) -> tuple[pd.DataFrame, bool]:
     return hist, True
 
 
-def fetch_and_save(start: dt.date | None = None, end: dt.date | None = None, progress=None) -> dict:
+def fetch_and_save(start: dt.date | None = None, end: dt.date | None = None, progress=None,
+                   force: bool = False) -> dict:
     """MANUAL fetch: download NSE files for missing trading days (default: from the day after
-    the last stored session up to today), add NIFTY closes, and save everything to history.csv."""
+    the last stored session up to today in India), add NIFTY prices, and save to history.csv.
+    Returns a report the app shows to the owner, date by date."""
     before = history_info()
-    end = end or dt.date.today()
+    end = end or today_ist()
     if start is None:
         start = (before["last"].date() + dt.timedelta(days=1)) if before["n"] else end - dt.timedelta(days=730)
-    if start <= end:
-        update_history(start, end, progress=progress)
+    report = update_history(start, end, progress=progress, force=force) if start <= end else {}
     hist, missing = load_cache()
     hist, nifty_ok = add_nifty(hist)
     save_cache(hist, missing)
     after = history_info()
-    return {"added": after["n"] - before["n"], "last": after["last"], "nifty_ok": nifty_ok}
+    recent = lambda d: (today_ist() - d).days <= 3
+    return {
+        "added": after["n"] - before["n"], "last": after["last"], "nifty_ok": nifty_ok,
+        "ok": [d for d, st in report.items() if st.startswith("ok")],
+        "partial": {d: st for d, st in report.items() if st.startswith("ok (")},
+        "not_published": [d for d, st in report.items() if st == "notfound" and recent(d)],
+        "holidays": [d for d, st in report.items() if st == "notfound" and not recent(d)],
+        "failed": {d: st for d, st in report.items() if not st.startswith("ok") and st != "notfound"},
+        "checked": sorted(report),
+    }
 
 
 def merge_into_history(new: pd.DataFrame) -> int:
