@@ -421,6 +421,14 @@ def compute_metrics(h: pd.DataFrame) -> pd.DataFrame:
     m["E2_20"] = nf_net.rolling(20, min_periods=15).sum()
     m["E_oi_cr"] = _col(h, "FS_NF_oi_cr")  # gross (long+short) - context only
 
+    # FII vs Client divergence: change in FII long share minus change in Client long share, 3 sessions
+    m["DIV"] = m["A1"].diff(3) - m["A5"].diff(3)
+    # Pro desks' net index-futures change, scaled by their average gross OI (scored contrarian)
+    pro_net = h["Pro_FIL"] - h["Pro_FIS"]
+    pro_scale = (h["Pro_FIL"] + h["Pro_FIS"]).rolling(20, min_periods=5).mean()
+    m["PRO_d5"] = (pro_net - pro_net.shift(5)) / pro_scale * 100
+    m["PRO_d20"] = (pro_net - pro_net.shift(20)) / pro_scale * 100
+
     m["issues"] = h.get("issues", pd.Series("", index=h.index)).fillna("")
     return m
 
@@ -450,11 +458,23 @@ METRIC_INFO = {
     "B4": ("Pro options net tilt", "Proprietary desks' option tilt"),
     "B6": ("FII options flow, 5 sessions", "Change in FII option tilt this week"),
     "C1": ("FII stock-futures long share", "FII risk appetite in single stocks"),
+    "DIV": ("FII vs Client divergence", "FII long-share change minus Client long-share change, 3 sessions"),
+    "PRO_d5": ("Pro net change, 5 sessions (contrarian)", "Pro desks adding longs scores bearish, and vice versa"),
+    "PRO_d20": ("Pro net change, 20 sessions (contrarian)", "Pro desks adding longs scores bearish, and vice versa"),
     "E2_5": ("FII NIFTY futures net ₹, 5 sessions", "Rupee buying minus selling of NIFTY futures"),
     "E2_20": ("FII NIFTY futures net ₹, 20 sessions", "Monthly rupee flow into NIFTY futures"),
 }
 
+# Scored the other way round: a high reading gives a bearish score.
+CONTRARIAN = {"PRO_d5", "PRO_d20"}
+
+# Rebalanced Dec 2026 after the Dec 2024 - Dec 2026 backtest (see manual, section 8):
+# FII futures-positioning metrics (A1, A3, E2) reversed in 2026 and are set to 0; they stay available.
 DEFAULT_WEIGHTS = {
+    "short": {"B4": 25, "B6": 20, "B1": 15, "DIV": 15, "PRO_d20": 15, "A4": 10},
+    "medium": {"A4": 20, "B4": 20, "C1": 20, "DIV": 15, "PRO_d5": 15, "B6": 10},
+}
+PREVIOUS_WEIGHTS = {
     "short": {"A3_5": 25, "B6": 25, "A4": 20, "E2_5": 15, "B4": 15},
     "medium": {"A1": 30, "A3_20": 20, "E2_20": 20, "C1": 15, "B3": 15},
 }
@@ -470,6 +490,8 @@ def score_metrics(m: pd.DataFrame, window: int = 252) -> tuple[pd.DataFrame, pd.
             continue
         pct[k] = rolling_pct(m[k], window)
         sc[k] = pct_to_score(pct[k])
+        if k in CONTRARIAN:
+            sc[k] = -sc[k]
     for k in ["A5", "A8", "C2", "D3"]:
         pct[k] = rolling_pct(m[k], window)
     return pct, sc
@@ -557,21 +579,24 @@ def confidence_flags(m: pd.DataFrame, pct: pd.DataFrame) -> list[str]:
 
 
 # ----------------------------------------------------------------- backtest
-def backtest(sig: pd.DataFrame, nifty: pd.Series) -> dict:
-    """Signal at T is usable at close of T+1. Short = T+1->T+6, medium = T+1->T+21."""
+def backtest(sig: pd.DataFrame, nifty: pd.Series, ws: dict | None = None, wm: dict | None = None) -> dict:
+    """Signal at T is usable at close of T+1. Short = T+1->T+6, medium = T+1->T+21.
+    Rows: each metric with a weight, the composite, and the previous (pre-Dec-2026) composite if present."""
     px = nifty.reindex(sig.index).ffill()
     entry = px.shift(-1)
     fwd = {"short": px.shift(-6) / entry - 1, "medium": px.shift(-21) / entry - 1}
+    ws = ws or DEFAULT_WEIGHTS["short"]
+    wm = wm or DEFAULT_WEIGHTS["medium"]
     res = {}
-    for hz, cols in [("short", list(DEFAULT_WEIGHTS["short"]) + ["SHORT"]),
-                     ("medium", list(DEFAULT_WEIGHTS["medium"]) + ["MEDIUM"])]:
+    for hz, cols in [("short", [k for k, v in ws.items() if v > 0] + ["SHORT", "PREV_SHORT"]),
+                     ("medium", [k for k, v in wm.items() if v > 0] + ["MEDIUM", "PREV_MEDIUM"])]:
         rows = []
         r = fwd[hz]
         for c in cols:
             if c not in sig:
                 continue
             s = sig[c]
-            if c in ("SHORT", "MEDIUM"):
+            if c in ("SHORT", "MEDIUM", "PREV_SHORT", "PREV_MEDIUM"):
                 s = s.apply(lambda v: np.nan if pd.isna(v) else
                             (2 if v >= 1 else 1 if v >= 0.4 else 0 if v > -0.4 else -1 if v > -1 else -2))
             df = pd.DataFrame({"s": s, "r": r}).dropna()
@@ -633,15 +658,18 @@ SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 def load_settings() -> dict:
     """Defaults every visitor sees; the owner can overwrite them from the app."""
     import json
+    # every metric gets a weight (0 = not used) so the owner can bring any back in
     base = {"years": 2, "window": 252,
-            "short": dict(DEFAULT_WEIGHTS["short"]), "medium": dict(DEFAULT_WEIGHTS["medium"])}
+            "short": {k: DEFAULT_WEIGHTS["short"].get(k, 0) for k in METRIC_INFO},
+            "medium": {k: DEFAULT_WEIGHTS["medium"].get(k, 0) for k in METRIC_INFO}}
     try:
         with open(SETTINGS_FILE) as f:
             saved = json.load(f)
         base["years"] = saved.get("years", base["years"])
         base["window"] = saved.get("window", base["window"])
-        for hz in ("short", "medium"):
-            base[hz].update({k: v for k, v in saved.get(hz, {}).items() if k in base[hz]})
+        if saved.get("version") == 2:  # weights saved before the Dec 2026 rebalance are ignored
+            for hz in ("short", "medium"):
+                base[hz] = {k: int(saved.get(hz, {}).get(k, 0)) for k in METRIC_INFO}
     except (OSError, ValueError):
         pass
     return base
@@ -650,7 +678,7 @@ def load_settings() -> dict:
 def save_settings(cfg: dict) -> str:
     import json
     os.makedirs(DATA_DIR, exist_ok=True)
-    txt = json.dumps(cfg, indent=2)
+    txt = json.dumps({"version": 2, **cfg}, indent=2)
     with open(SETTINGS_FILE, "w") as f:
         f.write(txt)
     return txt

@@ -25,7 +25,8 @@ BIAS_COL = {"Strong bullish": "#1e8449", "Bullish": "#27ae60", "Neutral": "#7f8c
             "Bearish": "#e67e22", "Strong bearish": "#c0392b", "Insufficient data": "#bdc3c7"}
 CAT_COL = {"FII": "#2e86c1", "DII": "#8e44ad", "Pro": "#d68910", "Client": "#17a589"}
 UNITS = {"A1": "%", "A3_5": "% of FII OI", "A3_20": "% of FII OI", "A4": "score", "B1": "%",
-         "B3": "%", "B4": "%", "B6": "pts", "C1": "%", "E2_5": "₹ cr", "E2_20": "₹ cr"}
+         "B3": "%", "B4": "%", "B6": "pts", "C1": "%", "E2_5": "₹ cr", "E2_20": "₹ cr",
+         "DIV": "pts", "PRO_d5": "% of Pro OI", "PRO_d20": "% of Pro OI"}
 
 st.markdown("""
 <style>
@@ -44,6 +45,14 @@ st.markdown("""
 def load_history(mtime: float) -> pd.DataFrame:
     """Read the saved CSV only - no network. Re-read whenever the file changes."""
     return core.load_cache()[0]
+
+
+@st.cache_data(show_spinner=False)
+def analyse(mtime: float, window: int):
+    full = core.load_cache()[0]
+    m = core.compute_metrics(full)
+    pct, sc = core.score_metrics(m, window)
+    return m, pct, sc
 
 
 def run_fetch(start=None, end=None, force=False):
@@ -266,11 +275,13 @@ def sidebar():
     window = st.sidebar.select_slider("Percentile look-back (sessions)", options=win_opts,
                                       value=cfg["window"] if cfg["window"] in win_opts else 252)
     with st.sidebar.expander("Short-term weights"):
-        ws = {k: st.slider(core.METRIC_INFO[k][0], 0, 100, int(v), 5, key=f"s_{k}")
-              for k, v in cfg["short"].items()}
+        st.caption("All metrics are listed; 0 = not used.")
+        ws = {k: st.slider(core.METRIC_INFO[k][0], 0, 100, int(cfg["short"].get(k, 0)), 5, key=f"s_{k}")
+              for k in core.METRIC_INFO}
     with st.sidebar.expander("Medium-term weights"):
-        wm = {k: st.slider(core.METRIC_INFO[k][0], 0, 100, int(v), 5, key=f"m_{k}")
-              for k, v in cfg["medium"].items()}
+        st.caption("All metrics are listed; 0 = not used.")
+        wm = {k: st.slider(core.METRIC_INFO[k][0], 0, 100, int(cfg["medium"].get(k, 0)), 5, key=f"m_{k}")
+              for k in core.METRIC_INFO}
     st.sidebar.caption("Changes apply to your session. Save them to make them what visitors see.")
     if st.sidebar.button("💾 Save as default for visitors", width="stretch"):
         txt = core.save_settings({"years": years, "window": window, "short": ws, "medium": wm})
@@ -312,10 +323,14 @@ def main():
         st.warning(f"Saved data ends {full['date'].max():%d %b %Y} ({stale} days ago). "
                    "Press **📥 Fetch new days from NSE** to update.")
 
-    m = core.compute_metrics(hist)
-    pct, sc = core.score_metrics(m, window)
+    # Score every day against its own trailing history using ALL saved data, then show the chosen period
+    m_all, pct_all, sc_all = analyse(info["mtime"], window)
+    keep = m_all.index >= hist["date"].min()
+    m, pct, sc = m_all[keep], pct_all[keep], sc_all[keep]
     short = core.composite(sc, ws)
     med = core.composite(sc, wm)
+    prev_short = core.composite(sc, core.PREVIOUS_WEIGHTS["short"])
+    prev_med = core.composite(sc, core.PREVIOUS_WEIGHTS["medium"])
     nifty = (hist.set_index("date")["NIFTY"].dropna() if "NIFTY" in hist.columns
              else pd.Series(dtype=float))
     end = core.today_ist()
@@ -362,9 +377,10 @@ def main():
                 st.markdown(f"<div class='flag'>{t}</div>", unsafe_allow_html=True)
 
         st.subheader("Scorecard")
-        for hz, w in [("Short term", ws), ("Medium term", wm)]:
+        for hz, w_all in [("Short term", ws), ("Medium term", wm)]:
+            w = {k: v for k, v in w_all.items() if v > 0}
             st.markdown(f"**{hz}**")
-            cols = st.columns(len(w))
+            cols = st.columns(max(len(w), 1))
             for col, (k, wt) in zip(cols, w.items()):
                 scv = sc.loc[last, k]
                 colr = SCORE_COL.get(int(scv), "#bdc3c7") if not pd.isna(scv) else "#bdc3c7"
@@ -685,7 +701,8 @@ def main():
             sig = sc.copy()
             sig["SHORT"], sig["MEDIUM"] = short, med
             try:
-                bt = core.backtest(sig, nifty)
+                sig["PREV_SHORT"], sig["PREV_MEDIUM"] = prev_short, prev_med
+                bt = core.backtest(sig, nifty, ws, wm)
             except Exception as e:
                 st.error(f"Backtest could not run: {e}")
                 bt = None
@@ -697,8 +714,12 @@ def main():
                     st.caption("Not enough data.")
                     continue
                 df = df.copy()
-                df["metric"] = df["metric"].map(lambda k: core.METRIC_INFO.get(k, (k,))[0] if k in core.METRIC_INFO
-                                                else f"▶ {k.title()} composite")
+                names = {"SHORT": "▶ Short-term composite (current weights)",
+                         "MEDIUM": "▶ Medium-term composite (current weights)",
+                         "PREV_SHORT": "▷ Short-term composite (pre-Dec-2026 weights)",
+                         "PREV_MEDIUM": "▷ Medium-term composite (pre-Dec-2026 weights)"}
+                df["metric"] = df["metric"].map(lambda k: core.METRIC_INFO[k][0] if k in core.METRIC_INFO
+                                                else names.get(k, k))
                 st.dataframe(df.set_index("metric").style.format("{:.2f}", na_rep="–").format("{:,.0f}", subset=["n"])
                              .background_gradient(subset=["rank corr"], cmap="RdYlGn", vmin=-0.3, vmax=0.3),
                              width="stretch")
@@ -734,7 +755,15 @@ def main():
 **Checks** — for every day, TOTAL long must equal TOTAL short in each segment and the four groups must add up to TOTAL.
 
 **Scoring** — every metric is turned into a percentile rank over the look-back: ≥80 → +2, 60–80 → +1,
-40–60 → 0, 20–40 → −1, ≤20 → −2. Build-up type (A4) is scored directly. Composite = weighted average (−2…+2).
+40–60 → 0, 20–40 → −1, ≤20 → −2. Build-up type (A4) is scored directly. Pro net change (5 and 20 sessions) is
+scored the other way round (contrarian). Every day is ranked against its own trailing look-back using all saved
+history, so the first days of the chosen period are scored as fully as the last. Composite = weighted average (−2…+2).
+
+**Weights (rebalanced Dec 2026)** — short term: Pro options tilt 25, FII options flow 20, FII options net tilt 15,
+FII vs Client divergence 15, Pro 20-session net change (contrarian) 15, FII build-up 10. Medium term: FII build-up 20,
+Pro options tilt 20, FII stock-futures long share 20, FII vs Client divergence 15, Pro 5-session net change
+(contrarian) 15, FII options flow 10. FII futures-positioning metrics reversed in 2026 and are set to 0; the Backtest
+tab compares the current and pre-Dec-2026 composites.
 Bias bands: ≥+1 strong bullish · +0.4…+1 bullish · −0.4…+0.4 neutral · −1…−0.4 bearish · ≤−1 strong bearish.
 
 **Flags** — expiry = total index-futures OI falls >20% in a day (that day and the next are flagged);
