@@ -16,7 +16,16 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
+import importlib
+
 import core
+
+# Streamlit Cloud reruns app.py after a GitHub update but can keep the OLD core.py in memory.
+# Reload core whenever its file has changed since it was imported.
+_core_mtime = os.path.getmtime(core.__file__)
+if getattr(core, "_loaded_mtime", None) != _core_mtime:
+    core = importlib.reload(core)
+    core._loaded_mtime = _core_mtime
 
 st.set_page_config(page_title="Participant F&O Bias Matrix", page_icon="🧭", layout="wide")
 
